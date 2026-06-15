@@ -1,6 +1,6 @@
 {
   "name": "paperclip-plugin-github-issues",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Paperclip plugin: bidirectional GitHub Issues sync",
   "type": "module",
   "paperclipPlugin": {
@@ -14,7 +14,7 @@
     "dev": "tsc --watch"
   },
   "peerDependencies": {
-    "@paperclipai/plugin-sdk": ">=0.1.0"
+    "@paperclipai/plugin-sdk": ">=2026.609.0"
   },
   "devDependencies": {
     "typescript": "^5.7.0"

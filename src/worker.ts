@@ -1,10 +1,22 @@
-import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
-import { TOOL_NAMES, WEBHOOK_KEYS, JOB_KEYS } from "./constants.js";
+import {
+  definePlugin,
+  runWorker,
+  type PluginContext,
+  type PluginWebhookInput,
+  type ToolResult,
+} from "@paperclipai/plugin-sdk";
+import { TOOL_DECLARATIONS, TOOL_NAMES, WEBHOOK_KEYS, JOB_KEYS } from "./constants.js";
 import * as github from "./github.js";
 import * as sync from "./sync.js";
 
+// The host invokes `onWebhook` as a top-level lifecycle hook (SDK 2026.609.0
+// removed `ctx.webhooks`). It does not receive the PluginContext, so we capture
+// the context provided to `setup()` here and reuse it in `onWebhook`.
+let pluginCtx: PluginContext | null = null;
+
 const plugin = definePlugin({
   async setup(ctx) {
+    pluginCtx = ctx;
     ctx.logger.info("GitHub Issues Sync plugin starting");
 
     // ---------------------------------------------------------------
@@ -17,137 +29,159 @@ const plugin = definePlugin({
       return ctx.secrets.resolve(ref);
     }
 
-    function getDefaultRepo(): string {
-      // Will be populated after config.get() in each handler
-      return "";
-    }
-
     // ---------------------------------------------------------------
     // Agent tool: search GitHub issues
     // ---------------------------------------------------------------
-    ctx.tools.register(TOOL_NAMES.search, async (input) => {
-      const token = await resolveToken();
-      const config = await ctx.config.get();
-      const repo =
-        (input.parameters.repo as string) ||
-        (config.defaultRepo as string) ||
-        "";
-      if (!repo) {
-        return {
-          error:
-            "No repository specified. Pass repo parameter or configure a default repository.",
+    ctx.tools.register(
+      TOOL_NAMES.search,
+      TOOL_DECLARATIONS[TOOL_NAMES.search],
+      async (params): Promise<ToolResult> => {
+        const p = (params ?? {}) as { query?: string; repo?: string };
+        const token = await resolveToken();
+        const config = await ctx.config.get();
+        const repo = p.repo || (config.defaultRepo as string) || "";
+        if (!repo) {
+          return {
+            error:
+              "No repository specified. Pass repo parameter or configure a default repository.",
+          };
+        }
+        const query = p.query ?? "";
+        const results = await github.searchIssues(
+          ctx.http.fetch.bind(ctx.http),
+          token,
+          repo,
+          query,
+        );
+        const data = {
+          total_count: results.total_count,
+          issues: results.items.map((issue) => ({
+            number: issue.number,
+            title: issue.title,
+            state: issue.state,
+            url: issue.html_url,
+            labels: issue.labels.map((l) => l.name),
+            assignees: issue.assignees.map((a) => a.login),
+            updated_at: issue.updated_at,
+          })),
         };
-      }
-      const query = input.parameters.query as string;
-      const results = await github.searchIssues(
-        ctx.http.fetch.bind(ctx.http),
-        token,
-        repo,
-        query,
-      );
-      return {
-        total_count: results.total_count,
-        issues: results.items.map((issue) => ({
-          number: issue.number,
-          title: issue.title,
-          state: issue.state,
-          url: issue.html_url,
-          labels: issue.labels.map((l) => l.name),
-          assignees: issue.assignees.map((a) => a.login),
-          updated_at: issue.updated_at,
-        })),
-      };
-    });
+        return {
+          content: `Found ${data.total_count} GitHub issue(s) in ${repo}.`,
+          data,
+        };
+      },
+    );
 
     // ---------------------------------------------------------------
-    // Agent tool: link a GitHub issue to the current Paperclip issue
+    // Agent tool: link a GitHub issue to a Paperclip issue
     // ---------------------------------------------------------------
-    ctx.tools.register(TOOL_NAMES.link, async (input) => {
-      const token = await resolveToken();
-      const config = await ctx.config.get();
-      const defaultRepo = config.defaultRepo as string | undefined;
-      const ref = github.parseGitHubIssueRef(
-        input.parameters.ghIssueUrl as string,
-        defaultRepo,
-      );
-      if (!ref) {
-        return { error: "Could not parse GitHub issue reference." };
-      }
-
-      const issueId = input.context?.issueId;
-      const companyId = input.context?.companyId;
-      if (!issueId || !companyId) {
-        return {
-          error: "This tool must be called in the context of a Paperclip issue.",
+    ctx.tools.register(
+      TOOL_NAMES.link,
+      TOOL_DECLARATIONS[TOOL_NAMES.link],
+      async (params, runCtx): Promise<ToolResult> => {
+        const p = (params ?? {}) as {
+          ghIssueUrl?: string;
+          paperclipIssueId?: string;
         };
-      }
+        const token = await resolveToken();
+        const config = await ctx.config.get();
+        const defaultRepo = config.defaultRepo as string | undefined;
+        const ref = github.parseGitHubIssueRef(p.ghIssueUrl ?? "", defaultRepo);
+        if (!ref) {
+          return { error: "Could not parse GitHub issue reference." };
+        }
 
-      // Check if already linked
-      const existing = await sync.getLink(ctx, issueId);
-      if (existing) {
+        const issueId = p.paperclipIssueId;
+        const companyId = runCtx.companyId;
+        if (!issueId || !companyId) {
+          return {
+            error:
+              "This tool requires paperclipIssueId and must run in a company context.",
+          };
+        }
+
+        // Check if already linked
+        const existing = await sync.getLink(ctx, issueId);
+        if (existing) {
+          return {
+            error: `This issue is already linked to ${existing.ghOwner}/${existing.ghRepo}#${existing.ghNumber}. Unlink first.`,
+          };
+        }
+
+        const ghIssue = await github.getIssue(
+          ctx.http.fetch.bind(ctx.http),
+          token,
+          ref.owner,
+          ref.repo,
+          ref.number,
+        );
+
+        const syncDirection =
+          (config.syncDirection as sync.IssueLink["syncDirection"]) ||
+          "bidirectional";
+
+        const link = await sync.createLink(ctx, {
+          paperclipIssueId: issueId,
+          paperclipCompanyId: companyId,
+          ghOwner: ref.owner,
+          ghRepo: ref.repo,
+          ghNumber: ref.number,
+          ghHtmlUrl: ghIssue.html_url,
+          ghState: ghIssue.state,
+          syncDirection,
+        });
+
         return {
-          error: `This issue is already linked to ${existing.ghOwner}/${existing.ghRepo}#${existing.ghNumber}. Unlink first.`,
+          content: `Linked Paperclip issue to ${ref.owner}/${ref.repo}#${ghIssue.number}.`,
+          data: {
+            linked: true,
+            github_issue: {
+              number: ghIssue.number,
+              title: ghIssue.title,
+              state: ghIssue.state,
+              url: ghIssue.html_url,
+            },
+            sync_direction: link.syncDirection,
+          },
         };
-      }
-
-      const ghIssue = await github.getIssue(
-        ctx.http.fetch.bind(ctx.http),
-        token,
-        ref.owner,
-        ref.repo,
-        ref.number,
-      );
-
-      const syncDirection =
-        (config.syncDirection as sync.IssueLink["syncDirection"]) ||
-        "bidirectional";
-
-      const link = await sync.createLink(ctx, {
-        paperclipIssueId: issueId,
-        paperclipCompanyId: companyId,
-        ghOwner: ref.owner,
-        ghRepo: ref.repo,
-        ghNumber: ref.number,
-        ghHtmlUrl: ghIssue.html_url,
-        ghState: ghIssue.state,
-        syncDirection,
-      });
-
-      return {
-        linked: true,
-        github_issue: {
-          number: ghIssue.number,
-          title: ghIssue.title,
-          state: ghIssue.state,
-          url: ghIssue.html_url,
-        },
-        sync_direction: link.syncDirection,
-      };
-    });
+      },
+    );
 
     // ---------------------------------------------------------------
     // Agent tool: unlink
     // ---------------------------------------------------------------
-    ctx.tools.register(TOOL_NAMES.unlink, async (input) => {
-      const issueId = input.context?.issueId;
-      if (!issueId) {
-        return {
-          error: "This tool must be called in the context of a Paperclip issue.",
-        };
-      }
+    ctx.tools.register(
+      TOOL_NAMES.unlink,
+      TOOL_DECLARATIONS[TOOL_NAMES.unlink],
+      async (params): Promise<ToolResult> => {
+        const p = (params ?? {}) as { paperclipIssueId?: string };
+        const issueId = p.paperclipIssueId;
+        if (!issueId) {
+          return { error: "This tool requires paperclipIssueId." };
+        }
 
-      const removed = await sync.removeLink(ctx, issueId);
-      return { unlinked: removed };
-    });
+        const removed = await sync.removeLink(ctx, issueId);
+        return {
+          content: removed
+            ? "Unlinked the GitHub issue from this Paperclip issue."
+            : "No GitHub link found for this Paperclip issue.",
+          data: { unlinked: removed },
+        };
+      },
+    );
 
     // ---------------------------------------------------------------
     // Paperclip event: issue status changed -> sync to GitHub
     // ---------------------------------------------------------------
     ctx.events.on("issue.updated", async (event) => {
-      const issueId = event.payload?.id as string | undefined;
+      const payload = (event.payload ?? {}) as {
+        id?: string;
+        status?: string;
+      };
+      const issueId = payload.id;
       if (!issueId) return;
 
-      const status = event.payload?.status as string | undefined;
+      const status = payload.status;
       if (!status) return;
 
       const link = await sync.getLink(ctx, issueId);
@@ -164,14 +198,18 @@ const plugin = definePlugin({
     // ---------------------------------------------------------------
     // Paperclip event: comment added -> bridge to GitHub
     // ---------------------------------------------------------------
-    ctx.events.on("issue.comment_added", async (event) => {
+    ctx.events.on("issue.comment.created", async (event) => {
       const config = await ctx.config.get();
       if (!config.syncComments) return;
 
-      const issueId = event.payload?.issueId as string | undefined;
-      const body = event.payload?.body as string | undefined;
-      const authorName =
-        (event.payload?.authorName as string) || "Paperclip user";
+      const payload = (event.payload ?? {}) as {
+        issueId?: string;
+        body?: string;
+        authorName?: string;
+      };
+      const issueId = payload.issueId;
+      const body = payload.body;
+      const authorName = payload.authorName || "Paperclip user";
       if (!issueId || !body) return;
 
       const link = await sync.getLink(ctx, issueId);
@@ -182,60 +220,6 @@ const plugin = definePlugin({
         await sync.bridgeCommentToGitHub(ctx, link, token, body, authorName);
       } catch (err) {
         ctx.logger.error("Failed to bridge comment to GitHub", { error: err });
-      }
-    });
-
-    // ---------------------------------------------------------------
-    // Webhook: GitHub events
-    // ---------------------------------------------------------------
-    ctx.webhooks?.register(WEBHOOK_KEYS.github, async (delivery) => {
-      const event = delivery.headers["x-github-event"] as string | undefined;
-      const payload = delivery.parsedBody as Record<string, unknown>;
-      if (!event || !payload) return;
-
-      const action = payload.action as string | undefined;
-      const issue = payload.issue as Record<string, unknown> | undefined;
-      if (!issue) return;
-
-      const number = issue.number as number;
-      const repoObj = payload.repository as Record<string, unknown>;
-      const fullName = repoObj?.full_name as string;
-      if (!fullName) return;
-
-      const [owner, repo] = fullName.split("/");
-      if (!owner || !repo) return;
-
-      const link = await sync.getLinkByGitHub(ctx, owner, repo, number);
-      if (!link) return;
-
-      // Issue state change
-      if (event === "issues" && (action === "closed" || action === "reopened")) {
-        const ghState = (action === "closed" ? "closed" : "open") as
-          | "open"
-          | "closed";
-        const ghIssue = {
-          state: ghState,
-        } as github.GitHubIssue;
-        await sync.syncFromGitHub(ctx, link, ghIssue);
-      }
-
-      // Comment created
-      if (event === "issue_comment" && action === "created") {
-        const config = await ctx.config.get();
-        if (!config.syncComments) return;
-
-        const comment = payload.comment as Record<string, unknown>;
-        const commentBody = comment?.body as string;
-        const commentUser = (comment?.user as Record<string, unknown>)
-          ?.login as string;
-
-        // Skip comments bridged from Paperclip (prevent echo loop)
-        if (commentBody?.includes("[synced from Paperclip]")) return;
-
-        const commentUrl = comment?.html_url as string;
-        await ctx.issues.addComment(link.paperclipIssueId, {
-          body: `**@${commentUser}** ([GitHub](${commentUrl})):\n\n${commentBody}`,
-        });
       }
     });
 
@@ -303,6 +287,66 @@ const plugin = definePlugin({
     });
 
     ctx.logger.info("GitHub Issues Sync plugin ready");
+  },
+
+  // ---------------------------------------------------------------
+  // Webhook: GitHub events (top-level lifecycle hook in SDK 2026.609.0)
+  // ---------------------------------------------------------------
+  async onWebhook(input: PluginWebhookInput) {
+    const ctx = pluginCtx;
+    if (!ctx) return;
+    if (input.endpointKey !== WEBHOOK_KEYS.github) return;
+
+    const eventHeader = input.headers["x-github-event"];
+    const event = Array.isArray(eventHeader) ? eventHeader[0] : eventHeader;
+    const payload = (input.parsedBody ?? {}) as Record<string, unknown>;
+    if (!event) return;
+
+    const action = payload.action as string | undefined;
+    const issue = payload.issue as Record<string, unknown> | undefined;
+    if (!issue) return;
+
+    const number = issue.number as number;
+    const repoObj = payload.repository as Record<string, unknown> | undefined;
+    const fullName = repoObj?.full_name as string | undefined;
+    if (!fullName) return;
+
+    const [owner, repo] = fullName.split("/");
+    if (!owner || !repo) return;
+
+    const link = await sync.getLinkByGitHub(ctx, owner, repo, number);
+    if (!link) return;
+
+    // Issue state change
+    if (event === "issues" && (action === "closed" || action === "reopened")) {
+      const ghState = (action === "closed" ? "closed" : "open") as
+        | "open"
+        | "closed";
+      const ghIssue = { state: ghState } as github.GitHubIssue;
+      await sync.syncFromGitHub(ctx, link, ghIssue);
+    }
+
+    // Comment created
+    if (event === "issue_comment" && action === "created") {
+      const config = await ctx.config.get();
+      if (!config.syncComments) return;
+
+      const comment = payload.comment as Record<string, unknown> | undefined;
+      const commentBody = comment?.body as string | undefined;
+      const commentUser = (comment?.user as Record<string, unknown> | undefined)
+        ?.login as string | undefined;
+      if (!commentBody) return;
+
+      // Skip comments bridged from Paperclip (prevent echo loop)
+      if (commentBody.includes("[synced from Paperclip]")) return;
+
+      const commentUrl = comment?.html_url as string | undefined;
+      await ctx.issues.createComment(
+        link.paperclipIssueId,
+        `**@${commentUser ?? "github"}** ([GitHub](${commentUrl ?? link.ghHtmlUrl})):\n\n${commentBody}`,
+        link.paperclipCompanyId,
+      );
+    }
   },
 
   async onHealth() {

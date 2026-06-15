@@ -6,6 +6,7 @@ import {
   PLUGIN_ID,
   PLUGIN_VERSION,
   SLOT_IDS,
+  TOOL_DECLARATIONS,
   TOOL_NAMES,
   WEBHOOK_KEYS,
 } from "./constants.js";
@@ -27,6 +28,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "plugin.state.read",
     "plugin.state.write",
     "events.subscribe",
+    "jobs.schedule",
     "http.outbound",
     "secrets.read-ref",
     "webhooks.receive",
@@ -87,58 +89,9 @@ const manifest: PaperclipPluginManifestV1 = {
     },
   ],
   tools: [
-    {
-      name: TOOL_NAMES.search,
-      displayName: "Search GitHub Issues",
-      description:
-        "Search GitHub issues in a configured repository. Returns matching issues with status, labels, and assignees.",
-      parametersSchema: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Search query (GitHub issue search syntax)",
-          },
-          repo: {
-            type: "string",
-            description:
-              "Repository in owner/repo format. Omit to use the configured default.",
-          },
-        },
-        required: ["query"],
-      },
-    },
-    {
-      name: TOOL_NAMES.link,
-      displayName: "Link GitHub Issue",
-      description:
-        "Link a GitHub issue to the current Paperclip issue for bidirectional sync.",
-      parametersSchema: {
-        type: "object",
-        properties: {
-          ghIssueUrl: {
-            type: "string",
-            description: "GitHub issue URL or owner/repo#number",
-          },
-        },
-        required: ["ghIssueUrl"],
-      },
-    },
-    {
-      name: TOOL_NAMES.unlink,
-      displayName: "Unlink GitHub Issue",
-      description: "Remove the sync link between a GitHub issue and the current Paperclip issue.",
-      parametersSchema: {
-        type: "object",
-        properties: {
-          ghIssueUrl: {
-            type: "string",
-            description: "GitHub issue URL or owner/repo#number",
-          },
-        },
-        required: ["ghIssueUrl"],
-      },
-    },
+    { name: TOOL_NAMES.search, ...TOOL_DECLARATIONS[TOOL_NAMES.search] },
+    { name: TOOL_NAMES.link, ...TOOL_DECLARATIONS[TOOL_NAMES.link] },
+    { name: TOOL_NAMES.unlink, ...TOOL_DECLARATIONS[TOOL_NAMES.unlink] },
   ],
   ui: {
     slots: [
